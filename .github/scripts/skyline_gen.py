@@ -5,7 +5,7 @@ Towers rise oldest->newest in a wave, then FREEZE at full height (no collapse).
 Month labels run along the base as a timeline. Pure SMIL, no JS.
 Usage: python3 skyline_gen.py <username> <output.svg>
 """
-import sys, re, datetime, urllib.request
+import sys, os, re, json, datetime, urllib.request
 
 UA = {"User-Agent": "Mozilla/5.0 (skyline-gen)"}
 HW, HD = 11.0, 5.5
@@ -74,6 +74,99 @@ def get_data(user):
         except:
             pass
     return grid, ncols, mx, ty, life, months
+
+
+# ---------------- languages ----------------
+# Byte-weighted languages across the user's own (non-fork) repos.
+# Markup/notebook formats are skipped so they don't drown out code.
+SKIP_LANGS = {"HTML", "CSS", "SCSS", "Sass", "Less", "Jupyter Notebook", "TeX", "Roff", "Rich Text Format"}
+LANG_TOP = 8
+
+
+def gh_json(url, data=None):
+    hdr = dict(UA, Accept="application/vnd.github+json")
+    tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if tok:
+        hdr["Authorization"] = f"Bearer {tok}"
+    body = json.dumps(data).encode() if data is not None else None
+    req = urllib.request.Request(url, data=body, headers=hdr)
+    return json.loads(urllib.request.urlopen(req).read().decode())
+
+
+def get_languages(user):
+    totals, colors = {}, {}
+    tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    try:
+        if tok:
+            q = """query($u:String!,$c:String){user(login:$u){repositories(first:100,after:$c,
+              ownerAffiliations:OWNER,isFork:false){pageInfo{hasNextPage endCursor}
+              nodes{languages(first:20){edges{size node{name color}}}}}}}"""
+            cur = None
+            while True:
+                r = gh_json("https://api.github.com/graphql", {"query": q, "variables": {"u": user, "c": cur}})
+                repos = r["data"]["user"]["repositories"]
+                for n in repos["nodes"]:
+                    for e in n["languages"]["edges"]:
+                        nm = e["node"]["name"]
+                        totals[nm] = totals.get(nm, 0) + e["size"]
+                        colors[nm] = e["node"]["color"] or "#8b949e"
+                if not repos["pageInfo"]["hasNextPage"]:
+                    break
+                cur = repos["pageInfo"]["endCursor"]
+        else:
+            repos = gh_json(f"https://api.github.com/users/{user}/repos?per_page=100&type=owner")
+            for rp in repos:
+                if rp.get("fork"):
+                    continue
+                for nm, sz in gh_json(rp["languages_url"]).items():
+                    totals[nm] = totals.get(nm, 0) + sz
+    except Exception as ex:
+        print(f"languages unavailable: {ex}", file=sys.stderr)
+        return []
+    items = sorted(((n, v) for n, v in totals.items() if n not in SKIP_LANGS), key=lambda x: -x[1])
+    tot = sum(v for _, v in items) or 1
+    top = items[:LANG_TOP]
+    rest = sum(v for _, v in items[LANG_TOP:])
+    out = [(n, v / tot, colors.get(n, "#8b949e")) for n, v in top]
+    if rest:
+        out.append(("Other", rest / tot, "#3d4a42"))
+    return out
+
+
+def lang_band(W, y, langs, animate):
+    """Terminal prompt + stacked bar + legend. Returns (svg, height)."""
+    if not langs:
+        return "", 0
+    x0, bw = 28, W - 56
+    parts = [
+        f'<text x="28" y="{y+14}" fill="#7df9aa" font-size="15" filter="url(#g)"><tspan fill="#39d65a">$</tspan> tokei ~/code --sort bytes | head -{LANG_TOP}</text>'
+    ]
+    by = y + 28
+    parts.append(f'<rect x="{x0}" y="{by}" width="{bw}" height="12" rx="3" fill="#06150c"/>')
+    parts.append(f'<clipPath id="lb"><rect x="{x0}" y="{by}" width="{bw}" height="12" rx="3"/></clipPath><g clip-path="url(#lb)">')
+    cx = x0
+    for i, (n, f, col) in enumerate(langs):
+        w = bw * f
+        a = (
+            f'<animate attributeName="width" begin="{0.4+i*0.12:.2f}s" dur="0.6s" values="0;{w:.1f}" fill="freeze" calcMode="spline" keySplines="0.34 0 0.2 1" keyTimes="0;1"/>'
+            if animate
+            else ""
+        )
+        parts.append(f'<rect x="{cx:.1f}" y="{by}" width="{0 if animate else round(w,1)}" height="12" fill="{col}">{a}</rect>')
+        cx += w
+    parts.append("</g>")
+    cols = 3 if W < 640 else 4
+    colw = bw / cols
+    ly = by + 34
+    for i, (n, f, col) in enumerate(langs):
+        lx = x0 + (i % cols) * colw
+        yy = ly + (i // cols) * 20
+        parts.append(
+            f'<rect x="{lx:.0f}" y="{yy-9}" width="10" height="10" rx="2" fill="{col}"/>'
+            f'<text x="{lx+16:.0f}" y="{yy}" fill="#e8fff0" font-size="12">{n} <tspan fill="#43b873">{f*100:.1f}%</tspan></text>'
+        )
+    rows = (len(langs) + cols - 1) // cols
+    return "".join(parts), 28 + 12 + 22 + rows * 20 + 6
 
 
 def ramp(t):
@@ -176,14 +269,16 @@ def anim_once(flat, full, delay):
     )
 
 
-def build(grid, ncols, mx, ty, life, months, animate=True):
+def build(grid, ncols, mx, ty, life, months, langs=(), animate=True):
     tw, (minx, miny, maxx, maxy) = towers(grid, ncols, mx)
     pad = 34
     ox = pad - minx
     oy = pad - miny + 86
     LABELBAND = 42
     W = int(maxx - minx + pad * 2)
-    H = int(maxy - miny + pad * 2 + 86 + LABELBAND)
+    H0 = int(maxy - miny + pad * 2 + 86 + LABELBAND)
+    lsvg, lh = lang_band(W, H0 - 26, list(langs), animate)
+    H = H0 + lh
     updated = datetime.date.today().isoformat()
     body = []
     for d in tw:
@@ -227,6 +322,7 @@ def build(grid, ncols, mx, ty, life, months, animate=True):
         frame_header(W, f"{life:,}", f"{ty:,}", str(mx))
         + f'<g transform="translate({ox:.0f},{oy:.0f})" filter="url(#g)">{"".join(body)}</g>'
         + "".join(labels)
+        + lsvg
     )
     return svg_shell(W, H, inner, updated)
 
@@ -235,5 +331,6 @@ if __name__ == "__main__":
     user = sys.argv[1] if len(sys.argv) > 1 else "sidpremkumar"
     out = sys.argv[2] if len(sys.argv) > 2 else "skyline.svg"
     grid, ncols, mx, ty, life, months = get_data(user)
-    open(out, "w").write(build(grid, ncols, mx, ty, life, months, animate=True))
-    print(f"wrote {out} | life={life:,} year={ty:,} busiest={mx} months={len(months)}")
+    langs = get_languages(user)
+    open(out, "w").write(build(grid, ncols, mx, ty, life, months, langs, animate=True))
+    print(f"wrote {out} | life={life:,} year={ty:,} busiest={mx} months={len(months)} langs={len(langs)}")

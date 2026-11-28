@@ -18,6 +18,9 @@ jobs:
           python-version: "3.12"
 
       - name: Render contribution skyline (stdlib only)
+        env:
+          # Optional SKYLINE_TOKEN (PAT with repo read) also counts private repos
+          GITHUB_TOKEN: ${{ secrets.SKYLINE_TOKEN || secrets.GITHUB_TOKEN }}
         run: python3 .github/scripts/skyline_gen.py "${{ github.repository_owner }}" skyline.svg
 
       - name: Commit if changed
