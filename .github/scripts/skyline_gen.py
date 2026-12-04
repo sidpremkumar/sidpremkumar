@@ -77,7 +77,8 @@ def get_data(user):
 
 
 # ---------------- languages ----------------
-# Byte-weighted languages across the user's own (non-fork) repos.
+# Primary: commit-weighted over the last 12 months (get_languages_by_commits).
+# Fallback: byte-weighted languages across the user's own (non-fork) repos.
 # Markup/notebook formats are skipped so they don't drown out code.
 SKIP_LANGS = {"HTML", "CSS", "SCSS", "Sass", "Less", "Jupyter Notebook", "TeX", "Roff", "Rich Text Format"}
 LANG_TOP = 8
@@ -91,6 +92,76 @@ def gh_json(url, data=None):
     body = json.dumps(data).encode() if data is not None else None
     req = urllib.request.Request(url, data=body, headers=hdr)
     return json.loads(urllib.request.urlopen(req).read().decode())
+
+
+def get_languages_by_commits(user):
+    """Weight languages by your commits over the last 12 months.
+    Each repo's commit count is split across its languages by byte share,
+    so a repo you touched 500 times counts far more than a big dormant one.
+    Owned repos (incl. private) are counted from their default-branch history,
+    which needs a token with Contents: read. Other people's public repos come
+    from the contributions graph."""
+    tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if not tok:
+        return []
+    since = (datetime.datetime.utcnow() - datetime.timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    langq = "languages(first:20){edges{size node{name color}}}"
+    repos = {}  # nameWithOwner -> (commits, language edges)
+    try:
+        uid = gh_json("https://api.github.com/graphql",
+                      {"query": "query($u:String!){user(login:$u){id}}", "variables": {"u": user}})["data"]["user"]["id"]
+        q = """query($u:String!,$c:String,$s:GitTimestamp!,$id:ID!){user(login:$u){repositories(first:50,after:$c,
+          ownerAffiliations:OWNER,isFork:false){pageInfo{hasNextPage endCursor}
+          nodes{nameWithOwner %s defaultBranchRef{target{... on Commit{history(since:$s,author:{id:$id}){totalCount}}}}}}}}""" % langq
+        cur = None
+        while True:
+            r = gh_json("https://api.github.com/graphql",
+                        {"query": q, "variables": {"u": user, "c": cur, "s": since, "id": uid}})
+            page = r["data"]["user"]["repositories"]
+            for n in page["nodes"]:
+                ref = n.get("defaultBranchRef") or {}
+                cnt = ((ref.get("target") or {}).get("history") or {}).get("totalCount", 0)
+                repos[n["nameWithOwner"]] = (cnt, n["languages"]["edges"])
+            if not page["pageInfo"]["hasNextPage"]:
+                break
+            cur = page["pageInfo"]["endCursor"]
+        q2 = """query($u:String!){user(login:$u){contributionsCollection{
+          commitContributionsByRepository(maxRepositories:100){
+            contributions{totalCount} repository{nameWithOwner %s}}}}}""" % langq
+        r = gh_json("https://api.github.com/graphql", {"query": q2, "variables": {"u": user}})
+        for c in r["data"]["user"]["contributionsCollection"]["commitContributionsByRepository"]:
+            name = c["repository"]["nameWithOwner"]
+            if name not in repos:
+                repos[name] = (c["contributions"]["totalCount"], c["repository"]["languages"]["edges"])
+    except Exception as ex:
+        print(f"commit-weighted languages unavailable: {ex}", file=sys.stderr)
+        return []
+    totals, colors = {}, {}
+    for n, edges in repos.values():
+        edges = [e for e in edges if e["node"]["name"] not in SKIP_LANGS]
+        size = sum(e["size"] for e in edges)
+        if not n or not size:
+            continue
+        for e in edges:
+            nm = e["node"]["name"]
+            totals[nm] = totals.get(nm, 0) + n * e["size"] / size
+            colors[nm] = e["node"]["color"] or "#8b949e"
+    print(f"commit-weighted: {sum(1 for n, _ in repos.values() if n)} repos, "
+          f"{sum(n for n, _ in repos.values()):,} commits", file=sys.stderr)
+    return summarize(totals, colors)
+
+
+def summarize(totals, colors):
+    items = sorted(((n, v) for n, v in totals.items() if n not in SKIP_LANGS), key=lambda x: -x[1])
+    if not items:
+        return []
+    tot = sum(v for _, v in items) or 1
+    top = items[:LANG_TOP]
+    rest = sum(v for _, v in items[LANG_TOP:])
+    out = [(n, v / tot, colors.get(n, "#8b949e")) for n, v in top]
+    if rest:
+        out.append(("Other", rest / tot, "#3d4a42"))
+    return out
 
 
 def get_languages(user):
@@ -123,14 +194,7 @@ def get_languages(user):
     except Exception as ex:
         print(f"languages unavailable: {ex}", file=sys.stderr)
         return []
-    items = sorted(((n, v) for n, v in totals.items() if n not in SKIP_LANGS), key=lambda x: -x[1])
-    tot = sum(v for _, v in items) or 1
-    top = items[:LANG_TOP]
-    rest = sum(v for _, v in items[LANG_TOP:])
-    out = [(n, v / tot, colors.get(n, "#8b949e")) for n, v in top]
-    if rest:
-        out.append(("Other", rest / tot, "#3d4a42"))
-    return out
+    return summarize(totals, colors)
 
 
 def lang_band(W, y, langs, animate):
@@ -139,7 +203,7 @@ def lang_band(W, y, langs, animate):
         return "", 0
     x0, bw = 28, W - 56
     parts = [
-        f'<text x="28" y="{y+14}" fill="#7df9aa" font-size="15" filter="url(#g)"><tspan fill="#39d65a">$</tspan> tokei ~/code --sort bytes | head -{LANG_TOP}</text>'
+        f'<text x="28" y="{y+14}" fill="#7df9aa" font-size="15" filter="url(#g)"><tspan fill="#39d65a">$</tspan> git log --author=sid --since=1.year | linguist --by-commits</text>'
     ]
     by = y + 28
     parts.append(f'<rect x="{x0}" y="{by}" width="{bw}" height="12" rx="3" fill="#06150c"/>')
@@ -331,6 +395,6 @@ if __name__ == "__main__":
     user = sys.argv[1] if len(sys.argv) > 1 else "sidpremkumar"
     out = sys.argv[2] if len(sys.argv) > 2 else "skyline.svg"
     grid, ncols, mx, ty, life, months = get_data(user)
-    langs = get_languages(user)
+    langs = get_languages_by_commits(user) or get_languages(user)
     open(out, "w").write(build(grid, ncols, mx, ty, life, months, langs, animate=True))
     print(f"wrote {out} | life={life:,} year={ty:,} busiest={mx} months={len(months)} langs={len(langs)}")
